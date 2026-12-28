@@ -102,6 +102,7 @@ class Tunnel:
     route_code: str = ""
     seq: str = ""
     name: str = ""
+    original_name: str = ""
     chainage_range: str = ""
     start_chainage: str = ""
     end_chainage: str = ""
@@ -904,7 +905,10 @@ def build_tunnels(table: TableData, cfg: dict[str, Any]) -> tuple[list[Tunnel], 
         if not t.length:
             t.warnings.append("缺少隧道长度")
         t.height = t.height or cfg["tunnel_height"]
-        t.name = re.sub(r"\s+", "", t.name)
+        base_name = re.sub(r"\s+", "", t.name)
+        t.original_name = re.sub(r"[（(]\d+(?:\.\d+)?[mM][）)]$", "", base_name)
+        # EICAD tunnel name appends its length, e.g. "二铺塘隧道(363m)"
+        t.name = f"{t.original_name}({t.length}m)" if t.length else t.original_name
         t.gzx_line = " ".join([t.code, t.name, t.start_chainage or "0", t.length or "0", t.height])
         tunnels.append(t)
     stats = {
@@ -938,7 +942,7 @@ TUNNEL_GZX_FIELDS = [
     ("隧道名", "隧道名称，不含空格"),
     ("起点桩号", "米，如 68668；加 C 表示中心桩号"),
     ("长度", "米，优先取源表长度列；与起终点桩号差不一致时提示复核"),
-    ("高度", "米，优先取源表高度列；缺失时采用默认隧道高度 4.5，需按设计复核"),
+    ("高度", "米，优先取源表高度列；缺失时采用默认隧道高度 5，需按设计复核"),
 ]
 
 TUNNEL_OUTPUT_HEADERS = [
@@ -1116,7 +1120,7 @@ def write_tunnel_xlsx(tunnels: list[Tunnel], cfg: dict[str, Any], out_path: Path
     nt.append([])
     nt.append(["本次转换参数", "值", "说明", ""])
     for label, key, note in [
-        ("隧道高度", "tunnel_height", "源表无高度列时采用（模板示例 4.5 m），需按设计复核"),
+        ("隧道高度", "tunnel_height", "源表无高度列时采用默认 5 m，需按设计复核"),
         ("隧道长度口径", "tunnel_length_source", "column=优先源表长度列；chainage=按终点−起点桩号重算"),
         ("左右幅代号", "tunnel_code_mode", "name=按名称/备注含左/右幅判 6/7，其余 3；route=Z*→6、Y*→7；all3=统一 3"),
     ]:
@@ -1137,8 +1141,130 @@ def write_tunnel_xlsx(tunnels: list[Tunnel], cfg: dict[str, Any], out_path: Path
     wb.save(str(out_path))
 
 
+COMBINED_HEADERS = [
+    "路线", "构造物类型", "序号", "构造物代号", "构造物名称", "起点桩号", "终点桩号",
+    "跨径描述字符", "上部结构描述字符", "中心位置参数", "默认梁高",
+    "隧道长度(m)", "隧道高度(m)", "备注", "GZX数据行", "校验提示",
+]
+
+COMBINED_ROUTE_HEADERS = [
+    "类型", "构造物代号", "构造物名称", "起点桩号", "终点桩号",
+    "跨径描述字符", "上部结构描述字符", "中心位置参数", "默认梁高",
+    "隧道长度(m)", "隧道高度(m)", "GZX数据行",
+]
+
+
+def start_sort_key(rec: Bridge | Tunnel) -> float:
+    try:
+        return float(rec.start_chainage)
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def combined_row(rec: Bridge | Tunnel) -> list[Any]:
+    if isinstance(rec, Tunnel):
+        return [rec.route, "隧道", rec.seq, rec.code, rec.name, rec.start_chainage,
+                rec.end_chainage, "", "", "", "", rec.length, rec.height, rec.remark,
+                rec.gzx_line, "；".join(rec.warnings)]
+    return [rec.route, "桥梁", rec.seq, rec.code, rec.name, rec.start_chainage,
+            rec.end_chainage, rec.span_desc, rec.structure_desc, rec.center_pos,
+            rec.default_height, "", "", rec.remark, rec.gzx_line,
+            "；".join(rec.warnings)]
+
+
+def combined_route_row(rec: Bridge | Tunnel) -> list[Any]:
+    if isinstance(rec, Tunnel):
+        return ["隧道", rec.code, rec.name, rec.start_chainage, rec.end_chainage,
+                "", "", "", "", rec.length, rec.height, rec.gzx_line]
+    return ["桥梁", rec.code, rec.name, rec.start_chainage, rec.end_chainage,
+            rec.span_desc, rec.structure_desc, rec.center_pos, rec.default_height,
+            "", "", rec.gzx_line]
+
+
+def write_combined_xlsx(bridges: list[Bridge], tunnels: list[Tunnel],
+                        cfg: dict[str, Any], out_path: Path) -> None:
+    """Write a single workbook with bridges and tunnels merged by route and chainage."""
+    if openpyxl is None:
+        raise RuntimeError("需要 openpyxl 写出 .xlsx 文件：python -m pip install openpyxl")
+    records = list(bridges) + list(tunnels)
+    routes = list(OrderedDict.fromkeys(r.route for r in records))
+    ordered = sorted(records, key=lambda r: (routes.index(r.route), start_sort_key(r)))
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "GZX转换结果"
+    ws.append(COMBINED_HEADERS)
+    for r in ordered:
+        ws.append(combined_row(r))
+    _style_sheet(ws, 1, len(ordered), len(COMBINED_HEADERS),
+                 [10, 10, 8, 12, 28, 14, 14, 42, 34, 14, 12, 14, 14, 30, 72, 34])
+
+    # Detailed bridge / tunnel sheets for source-value auditing
+    if bridges:
+        bs = wb.create_sheet("桥梁明细")
+        bs.append(OUTPUT_HEADERS)
+        for b in bridges:
+            bs.append(bridge_row(b))
+        _style_sheet(bs, 1, len(bridges), len(OUTPUT_HEADERS),
+                     [10, 8, 12, 26, 14, 14, 12, 12, 42, 34, 14, 12, 90,
+                      14, 14, 16, 40, 34, 10, 26])
+    if tunnels:
+        ts = wb.create_sheet("隧道明细")
+        ts.append(TUNNEL_OUTPUT_HEADERS)
+        for t in tunnels:
+            ts.append(tunnel_row(t))
+        _style_sheet(ts, 1, len(tunnels), len(TUNNEL_OUTPUT_HEADERS),
+                     [10, 8, 12, 26, 14, 14, 14, 14, 40, 32, 10, 60, 40])
+
+    # One sheet per route, bridges and tunnels interleaved by chainage
+    for route in routes:
+        name = re.sub(r"[\\/*?:\[\]]", "_", route)[:31]
+        if name == "GZX转换结果":
+            name += "_明细"
+        s = wb.create_sheet(name)
+        s.append(COMBINED_ROUTE_HEADERS)
+        recs = sorted([r for r in records if r.route == route], key=start_sort_key)
+        for r in recs:
+            s.append(combined_route_row(r))
+        _style_sheet(s, 1, len(recs), len(COMBINED_ROUTE_HEADERS),
+                     [10, 12, 28, 14, 14, 42, 34, 14, 12, 14, 14, 72])
+
+    sm = wb.create_sheet("路线汇总")
+    sm.append(["路线", "桥梁数", "隧道数", "构造物总数", "起点桩号范围", "说明"])
+    for route in routes:
+        recs = [r for r in records if r.route == route]
+        starts = [r.start_chainage for r in recs if r.start_chainage]
+        rng = (f"{min(starts, key=lambda x: float(x))} ~ {max(starts, key=lambda x: float(x))}"
+               if starts else "")
+        sm.append([route, sum(1 for r in recs if isinstance(r, Bridge)),
+                   sum(1 for r in recs if isinstance(r, Tunnel)), len(recs), rng,
+                   "同一路线的桥梁与隧道整合到一个 .GZX 文件，按起点桩号升序排列"])
+    _style_sheet(sm, 1, len(routes), 6, [14, 12, 12, 14, 32, 58])
+
+    nt = wb.create_sheet("规则与参数说明")
+    nt.append(["项目", "规则 / 取值", "说明", ""])
+    for label, value, note in [
+        ("桥隧整合规则", "同一路线合并输出", "按桩号 K 前代号判定路线；桥梁(10字段)与隧道(5字段)按起点桩号升序写入同一个 <路线>.GZX"),
+        ("路线分文件规则", "K 前代号即路线", "K69+668→K线；Y3K82+049→Y3线；Y4K92+557→Y4线；Z1K90+184→Z1线"),
+        ("隧道命名规则", "名称末尾追加 (长度m)", '如「二铺塘隧道(363m)」，长度取源表隧道长度列；名称不含空格以免破坏 GZX 字段分隔'),
+        ("隧道高度", str(cfg.get("tunnel_height", "5")), "源表无高度列时采用默认 5 m，需按设计复核"),
+        ("隧道长度口径", str(cfg.get("tunnel_length_source", "column")), "column=优先源表长度列；chainage=按终点−起点桩号重算"),
+        ("桥梁默认参数", f"斜交角 {cfg.get('skew','0')}，桥台长 {cfg.get('abut_start','4')}/{cfg.get('abut_end','4')}，梁高 {cfg.get('height','2.5')}",
+         "源表有对应列/数据时优先取源表；需按设计复核"),
+        ("编码与格式", "GBK/GB18030，CRLF", "每行以空格分隔；桥梁 10 字段、隧道 5 字段，导入 EICAD 前请复核设计值"),
+    ]:
+        nt.append([label, value, note, ""])
+    _style_sheet(nt, 1, 0, 4, [18, 48, 72, 12], freeze="A2")
+    for r in range(1, nt.max_row + 1):
+        for c in range(1, 5):
+            nt.cell(row=r, column=c).alignment = Alignment(vertical="center", wrap_text=True)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out_path))
+
+
 def write_gzx_files(records: list[Bridge] | list[Tunnel], cfg: dict[str, Any],
-                    out_dir: Path) -> list[Path]:
+                    out_dir: Path, sort_within_route: bool = False) -> list[Path]:
     template = Path(cfg["template"])
     header_lines = []
     if template.exists():
@@ -1166,7 +1292,10 @@ def write_gzx_files(records: list[Bridge] | list[Tunnel], cfg: dict[str, Any],
     for route in routes:
         fname = re.sub(r"[\\/*?:\[\]]", "_", route) + ".GZX"
         path = gzx_dir / fname
-        lines = list(header_lines) + [r.gzx_line for r in records if r.route == route]
+        recs = [r for r in records if r.route == route]
+        if sort_within_route:
+            recs = sorted(recs, key=start_sort_key)
+        lines = list(header_lines) + [r.gzx_line for r in recs]
         path.write_bytes(("\r\n".join(lines) + "\r\n").encode("gb18030", errors="replace"))
         written.append(path)
     return written
@@ -1190,7 +1319,8 @@ def route_matches(route: str, wanted: list[str]) -> bool:
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description="将桥梁/隧道一览表转换为 EICAD 构造物文件(*.GZX)")
-    p.add_argument("input", help="源桥梁或隧道一览表 (.xls / .xlsx / .xlsm)")
+    p.add_argument("inputs", nargs="+",
+                   help="源桥梁/隧道一览表，可同时传多个文件（如桥梁表 + 隧道表，自动按路线整合）")
     p.add_argument("--type", choices=["auto", "bridge", "tunnel"], default=None,
                    help="源表类型：auto=自动识别(默认)；bridge=桥梁表(10字段)；tunnel=隧道表(5字段)")
     p.add_argument("--output-dir", default=None, help="输出目录（默认与源文件同目录）")
@@ -1215,7 +1345,7 @@ def parse_args(argv=None):
     p.add_argument("--inherit-structure", action="store_true",
                    help="源表缺少上部构造时，沿用其他路线同名桥的上部构造（需人工复核）")
     p.add_argument("--tunnel-height", type=float, default=None,
-                   help="隧道默认高度(m)，源表无高度列时使用，默认 4.5（模板示例值）")
+                   help="隧道默认高度(m)，源表无高度列时使用，默认 5")
     p.add_argument("--tunnel-length-source", choices=["column", "chainage"], default=None,
                    help="隧道长度口径：column=优先源表长度列(默认)；chainage=按终点−起点桩号重算")
     p.add_argument("--tunnel-code-mode", choices=["name", "route", "all3"], default=None,
@@ -1237,7 +1367,7 @@ def main(argv=None) -> int:
         "structure_mode": "join",
         "inherit_structure": False,
         "center_pos_mode": "length",
-        "tunnel_height": "4.5",
+        "tunnel_height": "5",
         "tunnel_length_source": "column",
         "tunnel_code_mode": "name",
     }
@@ -1272,36 +1402,63 @@ def main(argv=None) -> int:
     if args.tunnel_code_mode is not None:
         cfg["tunnel_code_mode"] = args.tunnel_code_mode
 
-    src = Path(args.input).resolve()
-    out_dir = Path(args.output_dir).resolve() if args.output_dir else src.parent
+    srcs = [Path(x).resolve() for x in args.inputs]
+    out_dir = Path(args.output_dir).resolve() if args.output_dir else srcs[0].parent
     out_dir.mkdir(parents=True, exist_ok=True)
     sheet = int(args.sheet) if args.sheet is not None and str(args.sheet).isdigit() else args.sheet
-    table = load_table(src, sheet)
-    table_type = args.type if args.type and args.type != "auto" else detect_table_type(table)
     wanted = [x.strip() for x in args.routes.split(",") if x.strip()] if args.routes else None
-    xlsx_name = args.xlsx_name or f"{src.stem}_GZX格式.xlsx"
+    default_name = (f"{srcs[0].stem}_桥隧整合_GZX格式.xlsx" if len(srcs) > 1
+                    else f"{srcs[0].stem}_GZX格式.xlsx")
+    xlsx_name = args.xlsx_name or default_name
     xlsx_path = out_dir / xlsx_name
 
-    if table_type == "tunnel":
-        records, stats = build_tunnels(table, cfg)
-        if wanted:
-            records = [t for t in records if route_matches(t.route, wanted)]
-            stats["routes_filter"] = wanted
-            stats["tunnels"] = len(records)
-        write_tunnel_xlsx(records, cfg, xlsx_path)
-    else:
-        records, stats = build_bridges(table, cfg)
-        if wanted:
-            records = [b for b in records if route_matches(b.route, wanted)]
-            stats["routes_filter"] = wanted
-            stats["bridges"] = len(records)
-        write_xlsx(records, cfg, xlsx_path)
+    bridges: list[Bridge] = []
+    tunnels: list[Tunnel] = []
+    input_types = []
+    for src in srcs:
+        table = load_table(src, sheet)
+        table_type = args.type if args.type and args.type != "auto" else detect_table_type(table)
+        input_types.append(f"{src.name}:{table_type}")
+        if table_type == "tunnel":
+            recs, _st = build_tunnels(table, cfg)
+            tunnels.extend(recs)
+        else:
+            recs, _st = build_bridges(table, cfg)
+            bridges.extend(recs)
 
-    gzx_files = [] if args.no_gzx else write_gzx_files(records, cfg, out_dir)
+    if wanted:
+        bridges = [b for b in bridges if route_matches(b.route, wanted)]
+        tunnels = [t for t in tunnels if route_matches(t.route, wanted)]
+
+    sort_within_route = bool(bridges and tunnels)
+    if bridges and tunnels:
+        write_combined_xlsx(bridges, tunnels, cfg, xlsx_path)
+        records: list[Bridge] | list[Tunnel] = list(bridges) + list(tunnels)
+        stats = {"type": "combined", "bridges": len(bridges), "tunnels": len(tunnels),
+                 "structures": len(bridges) + len(tunnels),
+                 "routes": list(OrderedDict.fromkeys(r.route for r in records)),
+                 "warnings": sum(len(r.warnings) for r in records)}
+    elif tunnels:
+        write_tunnel_xlsx(tunnels, cfg, xlsx_path)
+        records = list(tunnels)
+        stats = {"type": "tunnel", "tunnels": len(tunnels),
+                 "routes": list(OrderedDict.fromkeys(t.route for t in tunnels)),
+                 "warnings": sum(len(t.warnings) for t in tunnels)}
+    else:
+        write_xlsx(bridges, cfg, xlsx_path)
+        records = list(bridges)
+        stats = {"type": "bridge", "bridges": len(bridges),
+                 "routes": list(OrderedDict.fromkeys(b.route for b in bridges)),
+                 "warnings": sum(len(b.warnings) for b in bridges)}
+    if wanted:
+        stats["routes_filter"] = wanted
+
+    gzx_files = [] if args.no_gzx else write_gzx_files(records, cfg, out_dir,
+                                                        sort_within_route=sort_within_route)
 
     print(json.dumps({
-        "input": str(src),
-        "type": table_type,
+        "inputs": [str(s) for s in srcs],
+        "input_types": input_types,
         "xlsx": str(xlsx_path),
         "gzx_files": [str(p) for p in gzx_files],
         "stats": stats,
