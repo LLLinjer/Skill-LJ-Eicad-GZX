@@ -1,6 +1,6 @@
 ---
 name: skill-lj-eicad-gzx
-description: "Convert highway bridge schedule spreadsheets (.xls/.xlsx) into EICAD structure information files (*.GZX) and GZX-format tables. Trigger when the user mentions EICAD, 构造物文件, GZX, 桥梁一览表, 桥梁表转构造物, or wants a bridge schedule mapped to EICAD's 10-field bridge rule format. Handles multi-route sections, merged headers/cells, multi-unit (分联) bridge rows, chainage formats, and span-string conversion."
+description: "Convert highway bridge and tunnel schedule spreadsheets (.xls/.xlsx/.xlsm) into EICAD structure information files (*.GZX) and GZX-format tables. Trigger when the user mentions EICAD, 构造物文件, GZX, 桥梁一览表, 隧道一览表, 隧道表转构造物, 桥梁表转构造物, or wants a bridge or tunnel schedule mapped to EICAD's rule format. Handles multi-route sections by chainage prefix, merged headers/cells, multi-unit (分联) bridge rows, chainage ranges, span-string conversion, and route-specific GZX output."
 agent_created: true
 ---
 
@@ -8,16 +8,16 @@ agent_created: true
 
 ## Purpose
 
-将公路桥梁一览表（Excel `.xls` / `.xlsx`）转换为 EICAD 可读取的构造物信息文件（`*.GZX`）以及等价的 GZX 格式表格。规则依据见 `references/GZX规则.md`，空白模板见 `assets/空白.GZX`。
+将公路**桥梁一览表**或**隧道一览表**（Excel `.xls` / `.xlsx` / `.xlsm`）转换为 EICAD 可读取的构造物信息文件（`*.GZX`）以及等价的 GZX 格式表格。桥梁输出 10 字段（代号 0/4/5），隧道输出 5 字段（代号 3/6/7），均按桩号 `K` 前代号分路线各出一份文件。规则依据见 `references/GZX规则.md`，空白模板见 `assets/空白.GZX`。
 
 ## When to Use
 
-- 用户提供桥梁一览表、桥梁工程数量表等，要求生成 EICAD 构造物文件 / GZX 文件 / GZX 格式表格。
-- 需要核对或换算桥梁桩号、跨径描述、桥名、上部构造与中心位置参数以导入 EICAD。
+- 用户提供桥梁一览表、桥梁工程数量表、隧道一览表等，要求生成 EICAD 构造物文件 / GZX 文件 / GZX 格式表格。
+- 需要核对或换算桩号、跨径描述、桥名、上部构造、中心位置参数、隧道起迄桩号与长度以导入 EICAD。
 
 ## Workflow
 
-1. 先读取 `references/GZX规则.md`，确认目标字段定义和当前源表的列含义。
+1. 先读取 `references/GZX规则.md`，确认目标字段定义和当前源表的列含义；脚本会自动识别源表是桥梁表还是隧道表（也可用 `--type bridge|tunnel` 强制指定）。
 2. 检查 Python 依赖；缺失时安装：`python -m pip install xlrd openpyxl`。
 3. 运行转换脚本（默认输出到源文件同目录，生成 `<源文件名>_GZX格式.xlsx` 与 `GZX/<路线>.GZX`）：
 
@@ -38,10 +38,11 @@ python "<skill目录>/scripts/convert_bridge_table.py" "<源表>" \
    也可通过 `--config <config.json>` 批量覆盖以上默认值；`--no-gzx` 只输出表格。
 
 5. 校验输出：
-   - 表格 `GZX转换结果` 的行数应等于「桥梁数」（一座桥一行，分联行已合并），每座桥的 `起点桩号` + `跨径描述字符` 总长与源表 `桥梁总长度` 一致。
-   - 检查 `校验提示` 列是否为空；检查 `路线汇总` 的各路线桥数与 `GZX/` 下文件清单一一对应（每条路线一个文件，无遗留旧文件）。
-   - `.GZX` 文件为 GBK/GB18030 编码文本，注释头复制自模板，数据行每行 10 个空格分隔字段。
-6. 向用户交付表格，并明确列出源表缺失而采用默认值的字段（斜交角、桥台长、梁高），提醒按设计图纸复核。
+   - 桥梁表：`GZX转换结果` 行数等于桥梁数（一座桥一行，分联行已合并），`起点桩号` + `跨径描述字符` 总长与源表长度一致，每行 10 个空格分隔字段。
+   - 隧道表：`GZX转换结果` 行数等于隧道记录数，`起点桩号` + `隧道长度` = `终点桩号`，每行 5 个空格分隔字段。
+   - 检查 `校验提示` 列；检查 `路线汇总` 的各路线构造物数与 `GZX/` 下文件清单一一对应（每条路线一个文件，无遗留旧文件）。
+   - `.GZX` 文件为 GBK/GB18030 编码文本，注释头复制自模板。
+6. 向用户交付表格，并明确列出源表缺失而采用默认值的字段（桥梁：斜交角、桥台长、梁高；隧道：高度默认 4.5 m），提醒按设计图纸复核。
 
 ## Handling Source Table Variations
 
@@ -55,6 +56,14 @@ python "<skill目录>/scripts/convert_bridge_table.py" "<源表>" \
 - 同名且同中心桩号的重复桥梁行会自动去重，保留分联明细更完整的一条。
 - 跨径字符串中 `×` 转为 `*`，中文括号与空格去除；`n*L*h` 形式若已含梁高（第三段 < 5 m）则原样保留。源表「联数×每联跨数×跨径」三段乘积（如 `3×5×30`、`2×(5×30)`）展开为总跨数与跨径（`15*30`、`10*30`），再据此计算中心位置参数。
 - 若某座桥所有分联的上部构造均为空，`.GZX` 行填占位符 `未填` 以免字段错位，并在 `校验提示` 列提示；需要时可用 `--inherit-structure` 从其他路线同名桥沿用（须人工复核）。
+
+## Tunnel Schedule Support（隧道表 → GZX）
+
+- **自动识别**：表头含「隧道名称 / 起迄桩号 / 起讫桩号 / 隧道长度」时按隧道表处理，输出 5 字段 `代号 隧道名 起点桩号 长度 高度`；代码为 `3`（整幅单洞）、`6`（左幅，纵断实线）、`7`（右幅，纵断虚线）。
+- **起迄桩号列**：按 `～ / ~ / 至 / -` 拆为起点与终点，起点支持 `K69+668`、`Y3K82+049`、`Y4K92+557` 等前缀写法，转成米数写入 GZX；终点前缀可与起点不同（如 `Y4K92+557～ K92+920`），路线归属取起点 `K` 前代号。
+- **长度与高度**：长度优先取源表「隧道长度(m)」列，缺失时按「终点桩号 − 起点桩号」计算，与桩号差不一致时在 `校验提示` 标注；高度取源表高度列，缺失默认 `4.5` m（模板示例值，须按设计复核），可用 `--tunnel-height` 覆盖。`--tunnel-length-source chainage` 可强制按桩号差重算长度。
+- **代号判定**：`--tunnel-code-mode name`（默认）按名称/备注中的「左幅/左线/左洞」→6、「右幅/右线/右洞」→7，其余→3；`route` 按 `Z*`→6、`Y*`→7、其余→3；`all3` 统一 3。
+- 合并的备注单元格会向下继承；表头纵向合并（如 A2:A3）与空行、无序号行都能正确跳过。
 
 ## Notes
 

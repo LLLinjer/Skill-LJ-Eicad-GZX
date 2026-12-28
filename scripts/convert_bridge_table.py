@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Convert a highway bridge schedule (.xls/.xlsx) into EICAD structure files (*.GZX).
+"""Convert highway bridge or tunnel schedules (.xls/.xlsx/.xlsm) into EICAD structure files (*.GZX).
 
 Usage:
-    python convert_bridge_table.py <input.xls|xlsx> [options]
+    python convert_bridge_table.py <input.xls|xlsx|xlsm> [options]
 
-The script reads multi-section bridge schedules (e.g. several route sections stacked
-in one sheet, multi-row merged headers, multi-row merged bridge records and per-unit
-"分联" rows), collapses the per-unit rows into one bridge per record, maps every
-bridge onto the 10 EICAD GZX fields, and writes:
+The script auto-detects whether the source is a bridge schedule or a tunnel schedule
+(or forces it with --type bridge|tunnel). It reads multi-section schedules (e.g. several
+route sections stacked in one sheet, vertically/horizontally merged headers, merged
+cells), maps each structure onto the EICAD GZX fields (10 fields for bridges, 5 fields
+for tunnels), and writes:
   1. a converted .xlsx workbook (GZX-format table + per-route sheets + notes)
   2. one <route>.GZX text file per route (GBK/GB18030 encoded, ready for EICAD)
 
-Dependencies: xlrd (for .xls), openpyxl (for .xlsx input/output).
+Route files follow the industry rule: the code before 'K' in a chainage (Y3K, Y4K,
+Z1K, ...) denotes the route; plain 'K' means the K line. Each route gets its own .GZX.
+
+Dependencies: xlrd (for .xls), openpyxl (for .xlsx/.xlsm input and .xlsx output).
 """
 
 from __future__ import annotations
@@ -90,6 +94,24 @@ class Bridge:
     default_height: str = "2.5"
     gzx_line: str = ""
     warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Tunnel:
+    route: str
+    route_code: str = ""
+    seq: str = ""
+    name: str = ""
+    chainage_range: str = ""
+    start_chainage: str = ""
+    end_chainage: str = ""
+    length: str = ""
+    height: str = ""
+    remark: str = ""
+    code: str = "3"
+    gzx_line: str = ""
+    warnings: list[str] = field(default_factory=list)
+    source_row: int = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -196,6 +218,8 @@ def parse_chainage(value: Any, fmt: str = "") -> str:
     s = str(value).strip()
     if not s:
         return ""
+    # Strip route prefix before K: Y3K82+049 -> 82+049, Y4K92+557 -> 92+557
+    s = re.sub(r"^[A-Za-z0-9]{1,6}[Kk](?=-?\d)", "", s)
     # K12+258.400 / K-0+338.000 / C25376.589 / 25376.589
     m = re.match(r"^[CKck]?\s*(-?\d+)\s*\+\s*(\d+(?:\.\d+)?)$", s)
     if m:
@@ -233,6 +257,23 @@ def chainage_prefix(value: Any, fmt: str = "") -> str:
 def has_default_k_format(fmt: str) -> bool:
     """True when a numeric chainage cell uses the plain '"K"' number format."""
     return bool(re.search(r'"K"', fmt or ""))
+
+
+def parse_chainage_range(value: Any) -> tuple[str, str]:
+    """Split a tunnel chainage range like 'K69+668 ～ K73+091' into (start, end) text."""
+    s = fmt_num(value)
+    if not s:
+        return "", ""
+    s = re.sub(r"\s*[～~•—–至到]\s*", "～", s)
+    if "～" in s:
+        left, right = s.split("～", 1)
+    else:
+        parts = re.split(r"\s+-\s+", s)
+        if len(parts) >= 2:
+            left, right = parts[0], "-".join(parts[1:])
+        else:
+            return s, ""
+    return left.strip(), right.strip()
 
 
 def detect_prefix_column(table: TableData, section: dict[str, Any]) -> int | None:
@@ -389,6 +430,57 @@ def map_columns(labels: list[str]) -> dict[str, int]:
         if found is not None:
             mapping[role] = found
     return mapping
+
+
+TUNNEL_HEADER_RULES = [
+    ("seq", (("序号", "编号"),)),
+    ("name", (("隧道名称", "隧道名", "构造物名称"),)),
+    ("chainage_range", (("起迄桩号", "起讫桩号", "起止桩号", "起终点桩号", "桩号范围", "桩号区间"),)),
+    ("start", (("起点桩号", "进口桩号"),)),
+    ("end", (("终点桩号", "出口桩号"),)),
+    ("length", (("隧道长度", "洞长", "长度"),)),
+    ("height", (("隧道高度", "洞高", "净高", "限界高度", "建筑限界"),)),
+    ("type", (("隧道类型", "洞型", "车道"),)),
+    ("remark", (("备注",),)),
+]
+
+
+def map_tunnel_columns(labels: list[str]) -> dict[str, int]:
+    mapping: dict[str, int] = {}
+    for role, groups in TUNNEL_HEADER_RULES:
+        found = match_col(labels, groups)
+        if found is not None:
+            mapping[role] = found
+    return mapping
+
+
+def detect_table_type(table: TableData) -> str:
+    """Auto-detect whether the source is a tunnel schedule or a bridge schedule."""
+    tokens = []
+    for row in table.values[:8]:
+        for v in row:
+            s = fmt_num(v)
+            if s:
+                tokens.append(s)
+    text = " ".join(tokens)
+    tunnel_hits = sum(1 for kw in ("隧道名称", "隧道名", "起迄桩号", "起讫桩号",
+                                  "起止桩号", "起终点桩号", "隧道长度", "洞长")
+                      if kw in text)
+    bridge_hits = sum(1 for kw in ("桥梁名称", "桥名", "孔数", "跨径", "上部构造", "上部结构")
+                      if kw in text)
+    if tunnel_hits and tunnel_hits >= bridge_hits:
+        return "tunnel"
+    if not bridge_hits and "隧道" in text:
+        return "tunnel"
+    return "bridge"
+
+
+def merged_val(table: TableData, r: int, c: int | None) -> str:
+    """Like cell_val, but inherit the anchor value for cells inside a merged region."""
+    if c is None:
+        return ""
+    anchor = table.covered.get((r, c), (r, c))
+    return fmt_num(table.raw(*anchor))
 
 
 def is_title_row(table: TableData, r: int) -> bool:
@@ -702,6 +794,129 @@ def build_bridges(table: TableData, cfg: dict[str, Any]) -> tuple[list[Bridge], 
 
 
 # --------------------------------------------------------------------------- #
+# Tunnel schedule parsing & mapping
+# --------------------------------------------------------------------------- #
+
+def parse_section_tunnels(table: TableData, section: dict[str, Any]) -> list[Tunnel]:
+    cols = section["cols"]
+    if "name" not in cols:
+        return []
+    prefix_col = detect_prefix_column(table, section)
+    section["prefix_col"] = prefix_col
+    tunnels: list[Tunnel] = []
+    for r in range(section["data_start"], section["data_end"]):
+        name = cell_val(table, r, cols["name"])
+        cr = cell_val(table, r, cols.get("chainage_range"))
+        start_txt = cell_val(table, r, cols.get("start"))
+        end_txt = cell_val(table, r, cols.get("end"))
+        if cr and not (start_txt and end_txt):
+            s_txt, e_txt = parse_chainage_range(cr)
+            start_txt = start_txt or s_txt
+            end_txt = end_txt or e_txt
+        if not name or not start_txt:
+            continue
+        if any(k in name for k in ("合计", "小计", "总计")):
+            continue
+        # Route code from the chainage prefix before 'K' (industry rule)
+        code = chainage_prefix(start_txt)
+        if not code:
+            code = chainage_prefix(end_txt)
+        if not code and prefix_col is not None:
+            code = fmt_num(table.anchor(r, prefix_col)).upper()
+        if not code and section.get("title_row", -1) == -1 and any(
+                has_default_k_format(table.fmt(r, c)) for c in cols.values() if c is not None):
+            code = "K"
+        seq = cell_val(table, r, cols.get("seq"))
+        if not seq and cols.get("seq") is not None:
+            anchor_rc = table.covered.get((r, cols["seq"]))
+            if anchor_rc:
+                seq = fmt_num(table.raw(*anchor_rc))
+        tunnels.append(Tunnel(
+            route=section["route"],
+            route_code=code,
+            seq=seq,
+            name=name,
+            chainage_range=cr or f"{start_txt}～{end_txt}",
+            start_chainage=parse_chainage(start_txt),
+            end_chainage=parse_chainage(end_txt),
+            length=cell_val(table, r, cols.get("length")),
+            height=cell_val(table, r, cols.get("height")),
+            remark=merged_val(table, r, cols.get("remark")),
+            source_row=r + 1,
+        ))
+    return tunnels
+
+
+def build_tunnels(table: TableData, cfg: dict[str, Any]) -> tuple[list[Tunnel], dict[str, Any]]:
+    sections = find_sections(table)
+    for sec in sections:
+        if cfg.get("route_name") and sec.get("title_row", -1) == -1:
+            sec["route"] = cfg["route_name"]
+        sec["cols"] = map_tunnel_columns(sec["labels"])
+        for role, spec in cfg.get("column_map", {}).items():
+            if isinstance(spec, str) and spec.strip().isalpha():
+                from openpyxl.utils import column_index_from_string
+                sec["cols"][role] = column_index_from_string(spec.strip().upper()) - 1
+            elif isinstance(spec, int):
+                sec["cols"][role] = spec
+    raw_tunnels: list[Tunnel] = []
+    for sec in sections:
+        raw_tunnels.extend(parse_section_tunnels(table, sec))
+
+    tunnels: list[Tunnel] = []
+    for t in raw_tunnels:
+        if t.route_code:
+            code = t.route_code.upper()
+            t.route = code if code.endswith("线") else code + "线"
+        elif not cfg.get("route_name") and not t.route.endswith("线"):
+            # Plain 'K69+668' chainage on an untitled sheet belongs to the K line
+            t.route = "K线"
+        # EICAD tunnel codes: 3 = full tunnel, 6 = left tube, 7 = right tube
+        mode = cfg.get("tunnel_code_mode", "name")
+        text = t.name + " " + t.remark
+        if mode == "route":
+            rc = t.route_code.upper()
+            t.code = "6" if rc.startswith("Z") else ("7" if rc.startswith("Y") else "3")
+        elif mode == "all3":
+            t.code = "3"
+        elif any(k in text for k in ("左幅", "左线", "左洞")):
+            t.code = "6"
+        elif any(k in text for k in ("右幅", "右线", "右洞")):
+            t.code = "7"
+        else:
+            t.code = "3"
+
+        try:
+            diff = float(t.end_chainage) - float(t.start_chainage)
+        except (TypeError, ValueError):
+            diff = None
+        src_len = t.length
+        if cfg.get("tunnel_length_source") == "chainage" and diff is not None:
+            t.length = fmt_num(diff)
+        elif not src_len and diff is not None:
+            t.length = fmt_num(diff)
+        if src_len and diff is not None:
+            try:
+                if abs(float(src_len) - diff) > 0.01:
+                    t.warnings.append(f"源表长度 {src_len} 与起终点桩号差 {fmt_num(diff)} 不一致，请复核")
+            except ValueError:
+                pass
+        if not t.length:
+            t.warnings.append("缺少隧道长度")
+        t.height = t.height or cfg["tunnel_height"]
+        t.name = re.sub(r"\s+", "", t.name)
+        t.gzx_line = " ".join([t.code, t.name, t.start_chainage or "0", t.length or "0", t.height])
+        tunnels.append(t)
+    stats = {
+        "type": "tunnel",
+        "sections": [s["route"] for s in sections],
+        "tunnels": len(tunnels),
+        "warnings": sum(len(t.warnings) for t in tunnels),
+    }
+    return tunnels, stats
+
+
+# --------------------------------------------------------------------------- #
 # Output writers
 # --------------------------------------------------------------------------- #
 
@@ -718,6 +933,20 @@ GZX_FIELDS = [
     ("默认梁高", "米，优先取源表，默认 2.5，需按设计复核"),
 ]
 
+TUNNEL_GZX_FIELDS = [
+    ("构造物代号", "3整幅 / 6左幅(纵断实线) / 7右幅(纵断虚线)"),
+    ("隧道名", "隧道名称，不含空格"),
+    ("起点桩号", "米，如 68668；加 C 表示中心桩号"),
+    ("长度", "米，优先取源表长度列；与起终点桩号差不一致时提示复核"),
+    ("高度", "米，优先取源表高度列；缺失时采用默认隧道高度 4.5，需按设计复核"),
+]
+
+TUNNEL_OUTPUT_HEADERS = [
+    "路线", "序号", "构造物代号", "隧道名称", "起点桩号", "终点桩号",
+    "隧道长度(m)", "隧道高度(m)", "原始起迄桩号", "备注", "源表行号",
+    "GZX数据行", "校验提示",
+]
+
 OUTPUT_HEADERS = [
     "路线", "序号", "构造物代号", "桥名", "起点桩号", "斜交角",
     "起点桥台长", "终点桥台长", "跨径描述字符", "上部结构描述字符",
@@ -725,6 +954,14 @@ OUTPUT_HEADERS = [
     "中心桩号(源表)", "终点桩号(源表)", "桥梁总长度(源表)",
     "原始孔数及跨径", "分联上部构造组合", "起点行号", "校验提示",
 ]
+
+
+def tunnel_row(t: Tunnel) -> list[Any]:
+    return [
+        t.route, t.seq, t.code, t.name, t.start_chainage, t.end_chainage,
+        t.length, t.height, t.chainage_range, t.remark, t.source_row,
+        t.gzx_line, "；".join(t.warnings),
+    ]
 
 
 def bridge_row(b: Bridge) -> list[Any]:
@@ -837,7 +1074,71 @@ def write_xlsx(bridges: list[Bridge], cfg: dict[str, Any], out_path: Path) -> No
     wb.save(str(out_path))
 
 
-def write_gzx_files(bridges: list[Bridge], cfg: dict[str, Any], out_dir: Path) -> list[Path]:
+def write_tunnel_xlsx(tunnels: list[Tunnel], cfg: dict[str, Any], out_path: Path) -> None:
+    if openpyxl is None:
+        raise RuntimeError("需要 openpyxl 写出 .xlsx 文件：python -m pip install openpyxl")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "GZX转换结果"
+    ws.append(TUNNEL_OUTPUT_HEADERS)
+    for t in tunnels:
+        ws.append(tunnel_row(t))
+    widths = [10, 8, 12, 24, 14, 14, 14, 14, 40, 32, 10, 60, 40]
+    _style_sheet(ws, 1, len(tunnels), len(TUNNEL_OUTPUT_HEADERS), widths)
+
+    routes = list(OrderedDict.fromkeys(t.route for t in tunnels))
+    gzx_headers = [f[0] for f in TUNNEL_GZX_FIELDS]
+    for route in routes:
+        name = re.sub(r"[\\/*?:\[\]]", "_", route)[:31]
+        if name == "GZX转换结果":
+            name += "_明细"
+        s = wb.create_sheet(name)
+        s.append(gzx_headers)
+        for t in [x for x in tunnels if x.route == route]:
+            s.append([t.code, t.name, t.start_chainage, t.length, t.height])
+        _style_sheet(s, 1, sum(1 for x in tunnels if x.route == route), 5,
+                     [12, 28, 16, 14, 14])
+
+    sm = wb.create_sheet("路线汇总")
+    sm.append(["路线", "隧道数", "起点桩号范围", "说明"])
+    for route in routes:
+        ts = [x for x in tunnels if x.route == route]
+        starts = [x.start_chainage for x in ts if x.start_chainage]
+        rng = (f"{min(starts, key=lambda x: float(x))} ~ {max(starts, key=lambda x: float(x))}"
+               if starts else "")
+        sm.append([route, len(ts), rng, "按路线单独输出 .GZX 文件，避免桩号体系混用"])
+    _style_sheet(sm, 1, len(routes), 4, [14, 12, 32, 50])
+
+    nt = wb.create_sheet("规则与参数说明")
+    nt.append(["GZX字段序号", "字段名称", "填写规则 / 来源", "本次默认参数"])
+    for i, (fname, desc) in enumerate(TUNNEL_GZX_FIELDS, 1):
+        nt.append([i, fname, desc, ""])
+    nt.append([])
+    nt.append(["本次转换参数", "值", "说明", ""])
+    for label, key, note in [
+        ("隧道高度", "tunnel_height", "源表无高度列时采用（模板示例 4.5 m），需按设计复核"),
+        ("隧道长度口径", "tunnel_length_source", "column=优先源表长度列；chainage=按终点−起点桩号重算"),
+        ("左右幅代号", "tunnel_code_mode", "name=按名称/备注含左/右幅判 6/7，其余 3；route=Z*→6、Y*→7；all3=统一 3"),
+    ]:
+        nt.append([label, str(cfg.get(key, "")), note, ""])
+    nt.append([])
+    nt.append(["路线分文件规则", "桩号中 K 之前的代号（如 Y3K、Y4K、Y5K、Z1K）表示该构造物所属路线；"
+                              "K 前无代号时默认 K 线。每条路线单独输出一份 .GZX 文件，不混放。", "", ""])
+    nt.append(["起迄桩号拆分", "「起迄桩号」列按 ～ / ~ / 至 / - 拆为起点与终点；起点桩号取米数写入 GZX，"
+                             "终点桩号保留在表格中供长度核对。", "", ""])
+    nt.append(["重要提示", "隧道 GZX 文件为 GBK/GB18030 编码文本，每行 5 个字段："
+                          "代号 隧道名 起点桩号 长度 高度；请结合设计图纸复核后再导入 EICAD。", "", ""])
+    _style_sheet(nt, 1, 0, 4, [16, 40, 66, 16], freeze="A2")
+    for r in range(1, nt.max_row + 1):
+        for c in range(1, 5):
+            nt.cell(row=r, column=c).alignment = Alignment(vertical="center", wrap_text=True)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(str(out_path))
+
+
+def write_gzx_files(records: list[Bridge] | list[Tunnel], cfg: dict[str, Any],
+                    out_dir: Path) -> list[Path]:
     template = Path(cfg["template"])
     header_lines = []
     if template.exists():
@@ -855,7 +1156,7 @@ def write_gzx_files(bridges: list[Bridge], cfg: dict[str, Any], out_dir: Path) -
             if s.startswith("//") or not s:
                 header_lines.append(line.rstrip())
     written = []
-    routes = list(OrderedDict.fromkeys(b.route for b in bridges))
+    routes = list(OrderedDict.fromkeys(r.route for r in records))
     gzx_dir = out_dir / "GZX"
     gzx_dir.mkdir(parents=True, exist_ok=True)
     expected_names = {re.sub(r"[\\/*?:\[\]]", "_", route) + ".GZX" for route in routes}
@@ -865,7 +1166,7 @@ def write_gzx_files(bridges: list[Bridge], cfg: dict[str, Any], out_dir: Path) -
     for route in routes:
         fname = re.sub(r"[\\/*?:\[\]]", "_", route) + ".GZX"
         path = gzx_dir / fname
-        lines = list(header_lines) + [b.gzx_line for b in bridges if b.route == route]
+        lines = list(header_lines) + [r.gzx_line for r in records if r.route == route]
         path.write_bytes(("\r\n".join(lines) + "\r\n").encode("gb18030", errors="replace"))
         written.append(path)
     return written
@@ -888,8 +1189,10 @@ def route_matches(route: str, wanted: list[str]) -> bool:
 
 
 def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="将桥梁一览表转换为 EICAD 构造物文件(*.GZX)")
-    p.add_argument("input", help="源桥梁一览表 (.xls / .xlsx)")
+    p = argparse.ArgumentParser(description="将桥梁/隧道一览表转换为 EICAD 构造物文件(*.GZX)")
+    p.add_argument("input", help="源桥梁或隧道一览表 (.xls / .xlsx / .xlsm)")
+    p.add_argument("--type", choices=["auto", "bridge", "tunnel"], default=None,
+                   help="源表类型：auto=自动识别(默认)；bridge=桥梁表(10字段)；tunnel=隧道表(5字段)")
     p.add_argument("--output-dir", default=None, help="输出目录（默认与源文件同目录）")
     p.add_argument("--xlsx-name", default=None, help="输出表格文件名（默认 <源文件名>_GZX格式.xlsx）")
     p.add_argument("--template", default=None, help="空白.GZX 模板路径（默认使用 skill 内置 assets/空白.GZX）")
@@ -911,6 +1214,12 @@ def parse_args(argv=None):
     p.add_argument("--structure-mode", choices=["join", "primary"], default=None, help="上部构造写法")
     p.add_argument("--inherit-structure", action="store_true",
                    help="源表缺少上部构造时，沿用其他路线同名桥的上部构造（需人工复核）")
+    p.add_argument("--tunnel-height", type=float, default=None,
+                   help="隧道默认高度(m)，源表无高度列时使用，默认 4.5（模板示例值）")
+    p.add_argument("--tunnel-length-source", choices=["column", "chainage"], default=None,
+                   help="隧道长度口径：column=优先源表长度列(默认)；chainage=按终点−起点桩号重算")
+    p.add_argument("--tunnel-code-mode", choices=["name", "route", "all3"], default=None,
+                   help="隧道代号：name=按名称/备注含左/右幅判6/7其余3(默认)；route=Z*→6、Y*→7；all3=统一3")
     p.add_argument("--no-gzx", action="store_true", help="只输出表格，不生成 .GZX 文件")
     return p.parse_args(argv)
 
@@ -928,6 +1237,9 @@ def main(argv=None) -> int:
         "structure_mode": "join",
         "inherit_structure": False,
         "center_pos_mode": "length",
+        "tunnel_height": "4.5",
+        "tunnel_length_source": "column",
+        "tunnel_code_mode": "name",
     }
     if args.config:
         cfg.update(json.loads(Path(args.config).read_text(encoding="utf-8")))
@@ -953,26 +1265,43 @@ def main(argv=None) -> int:
         cfg["column_map"] = json.loads(args.column_map)
     if args.template is not None:
         cfg["template"] = args.template
+    if args.tunnel_height is not None:
+        cfg["tunnel_height"] = fmt_num(args.tunnel_height)
+    if args.tunnel_length_source is not None:
+        cfg["tunnel_length_source"] = args.tunnel_length_source
+    if args.tunnel_code_mode is not None:
+        cfg["tunnel_code_mode"] = args.tunnel_code_mode
 
     src = Path(args.input).resolve()
     out_dir = Path(args.output_dir).resolve() if args.output_dir else src.parent
     out_dir.mkdir(parents=True, exist_ok=True)
     sheet = int(args.sheet) if args.sheet is not None and str(args.sheet).isdigit() else args.sheet
     table = load_table(src, sheet)
-    bridges, stats = build_bridges(table, cfg)
-    if args.routes:
-        wanted = [x.strip() for x in args.routes.split(",") if x.strip()]
-        bridges = [b for b in bridges if route_matches(b.route, wanted)]
-        stats["routes_filter"] = wanted
-        stats["bridges"] = len(bridges)
-
+    table_type = args.type if args.type and args.type != "auto" else detect_table_type(table)
+    wanted = [x.strip() for x in args.routes.split(",") if x.strip()] if args.routes else None
     xlsx_name = args.xlsx_name or f"{src.stem}_GZX格式.xlsx"
     xlsx_path = out_dir / xlsx_name
-    write_xlsx(bridges, cfg, xlsx_path)
-    gzx_files = [] if args.no_gzx else write_gzx_files(bridges, cfg, out_dir)
+
+    if table_type == "tunnel":
+        records, stats = build_tunnels(table, cfg)
+        if wanted:
+            records = [t for t in records if route_matches(t.route, wanted)]
+            stats["routes_filter"] = wanted
+            stats["tunnels"] = len(records)
+        write_tunnel_xlsx(records, cfg, xlsx_path)
+    else:
+        records, stats = build_bridges(table, cfg)
+        if wanted:
+            records = [b for b in records if route_matches(b.route, wanted)]
+            stats["routes_filter"] = wanted
+            stats["bridges"] = len(records)
+        write_xlsx(records, cfg, xlsx_path)
+
+    gzx_files = [] if args.no_gzx else write_gzx_files(records, cfg, out_dir)
 
     print(json.dumps({
         "input": str(src),
+        "type": table_type,
         "xlsx": str(xlsx_path),
         "gzx_files": [str(p) for p in gzx_files],
         "stats": stats,
